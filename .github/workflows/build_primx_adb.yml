@@ -1,0 +1,80 @@
+name: Build PrimX ADB Pairing JNI
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'app/src/main/cpp/**'
+      - '.github/workflows/build_primx_adb.yml'
+
+jobs:
+  build-jnilibs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ninja and XZ
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ninja-build xz-utils
+
+      - name: Locate Android NDK
+        id: ndk
+        run: |
+          NDK_PATH="${ANDROID_NDK_HOME:-}"
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            NDK_PATH="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            echo "Android NDK not found"
+            exit 1
+          fi
+          echo "path=$NDK_PATH" >> "$GITHUB_OUTPUT"
+          echo "Using NDK: $NDK_PATH"
+
+      - name: Clone BoringSSL
+        run: |
+          git clone --depth 1 https://boringssl.googlesource.com/boringssl /tmp/boringssl
+
+      - name: Build arm64-v8a and armeabi-v7a (16KB aligned)
+        env:
+          NDK_PATH: ${{ steps.ndk.outputs.path }}
+        run: |
+          mkdir -p dist/jniLibs
+          for ABI in arm64-v8a armeabi-v7a; do
+            echo "=== Building $ABI ==="
+            BUILD_DIR="/tmp/build_primx_adb_${ABI}"
+            rm -rf "$BUILD_DIR"
+            cmake -S app/src/main/cpp -B "$BUILD_DIR" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" \
+              -DANDROID_PLATFORM=android-21 \
+              -DANDROID_STL=c++_static \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DOPENSSL_NO_ASM=ON \
+              -DBUILD_TESTING=OFF \
+              -DBORINGSSL_DIR=/tmp/boringssl
+            cmake --build "$BUILD_DIR" --target primx_adb_pair -j"$(nproc)"
+            mkdir -p "dist/jniLibs/$ABI"
+            cp "$BUILD_DIR/libprimx_adb_pair.so" "dist/jniLibs/$ABI/libprimx_adb_pair.so"
+            ls -lh "dist/jniLibs/$ABI/libprimx_adb_pair.so"
+            READELF="$(find "$NDK_PATH/toolchains/llvm/prebuilt" -name llvm-readelf | head -n 1)"
+            if [ -n "$READELF" ]; then
+              "$READELF" -l "dist/jniLibs/$ABI/libprimx_adb_pair.so" | grep LOAD || true
+            fi
+          done
+
+      - name: Pack Compact .tar.xz for Mobile Download
+        run: |
+          tar -C dist -cJf dist/primx_adb_pair_jnilibs.tar.xz jniLibs
+          ls -lh dist/primx_adb_pair_jnilibs.tar.xz
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: primx-adb-pair-jnilibs
+          path: |
+            dist/primx_adb_pair_jnilibs.tar.xz
+            dist/jniLibs
+          retention-days: 30
